@@ -257,10 +257,99 @@ jobs:
           python -m pip install -r requirements.txt
           bash scripts/checkout-client.sh android "$RUNNER_TEMP/android"
           python scripts/prepare_clients.py android "$RUNNER_TEMP/android"
-      - name: Install Android SDK components
+      - name: Locate or install pinned Android SDK components
+        shell: bash
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+          set -euo pipefail
+          df -h "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+          sdk=""
+          manager=""
+          # Hosted runner images may omit the SDK manager from PATH.
+          for candidate in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" /usr/local/lib/android/sdk /opt/android-sdk "$HOME/Android/Sdk"; do
+            [[ -n "$candidate" && -d "$candidate" && -w "$candidate" ]] || continue
+            if [[ -z "$sdk" ]]; then sdk="$candidate"; fi
+            if [[ -x "$candidate/cmdline-tools/latest/bin/sdkmanager" ]]; then
+              sdk="$candidate"
+              manager="$candidate/cmdline-tools/latest/bin/sdkmanager"
+              break
+            fi
+            found="$(find "$candidate/cmdline-tools" -type f -path '*/bin/sdkmanager' -print 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [[ -n "$found" && -x "$found" ]]; then sdk="$candidate"; manager="$found"; break; fi
+          done
+          if [[ -z "$manager" ]]; then
+            path_manager="$(command -v sdkmanager || true)"
+            if [[ -n "$path_manager" ]]; then
+              path_manager="$(readlink -f "$path_manager")"
+              case "$path_manager" in
+                */cmdline-tools/*/bin/sdkmanager)
+                  candidate="${path_manager%/cmdline-tools/*}"
+                  if [[ -w "$candidate" ]]; then sdk="$candidate"; manager="$path_manager"; fi ;;
+              esac
+            fi
+          fi
+          if [[ -z "$sdk" ]]; then sdk="$RUNNER_TEMP/onyx-android-sdk"; mkdir -p "$sdk"; fi
+          if [[ -z "$manager" ]]; then
+            # Use Google's official stable repository manifest; verify archive metadata and hash.
+            tools_dir="$(mktemp -d "$RUNNER_TEMP/android-cli.XXXXXX")"
+            curl --fail --show-error --silent --location --retry 4 --retry-all-errors \
+              https://dl.google.com/android/repository/repository2-1.xml -o "$tools_dir/repository.xml"
+            python - "$tools_dir/repository.xml" "$tools_dir/metadata" <<'PY'
+          import re, sys, xml.etree.ElementTree as ET
+          from pathlib import Path
+          root = ET.parse(sys.argv[1]).getroot()
+          def local(tag): return tag.rsplit("}", 1)[-1]
+          choices = []
+          for pkg in root.iter():
+              if local(pkg.tag) != "remotePackage" or pkg.get("path") != "cmdline-tools;latest":
+                  continue
+              channel = [c.get("ref") for c in pkg if local(c.tag) == "channelRef"]
+              if channel and channel != ["channel-0"]:
+                  continue
+              for archive in pkg.iter():
+                  if local(archive.tag) != "archive":
+                      continue
+                  values = {local(c.tag): (c.text or "").strip() for c in archive.iter()}
+                  filename, checksum = values.get("url", ""), values.get("checksum", "")
+                  if values.get("host-os") == "linux" and re.fullmatch(r"commandlinetools-linux-[0-9]+_latest\.zip", filename):
+                      if not re.fullmatch(r"[a-fA-F0-9]{40}|[a-fA-F0-9]{64}", checksum):
+                          raise SystemExit("Invalid official archive checksum")
+                      choices.append((filename, checksum.lower()))
+          if len(choices) != 1:
+              raise SystemExit("Expected one official stable Linux command-line tools archive")
+          Path(sys.argv[2]).write_text("\n".join(choices[0]) + "\n")
+          PY
+            mapfile -t metadata < "$tools_dir/metadata"
+            filename="${metadata[0]}"; checksum="${metadata[1]}"
+            curl --fail --show-error --silent --location --retry 4 --retry-all-errors \
+              "https://dl.google.com/android/repository/$filename" -o "$tools_dir/$filename"
+            if [[ "${#checksum}" == 64 ]]; then check=sha256sum; else check=sha1sum; fi
+            printf '%s  %s\n' "$checksum" "$tools_dir/$filename" | "$check" -c -
+            unzip -q "$tools_dir/$filename" -d "$tools_dir/unpacked"
+            mkdir -p "$sdk/cmdline-tools"
+            test ! -e "$sdk/cmdline-tools/onyx-stable"
+            mv "$tools_dir/unpacked/cmdline-tools" "$sdk/cmdline-tools/onyx-stable"
+            manager="$sdk/cmdline-tools/onyx-stable/bin/sdkmanager"
+          fi
+          test -x "$manager"
+          export ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk"
+          echo "SDK root: $sdk"
+          echo "SDK manager: $manager"
+          "$manager" --sdk_root="$sdk" --version
+          # With pipefail disabled only for this pipeline, sdkmanager failures still fail the step
+          # while the expected SIGPIPE from yes does not.
+          set +o pipefail
+          yes | "$manager" --sdk_root="$sdk" --licenses >/dev/null
+          set -o pipefail
+          "$manager" --sdk_root="$sdk" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+          test -f "$sdk/platforms/android-36/android.jar"
+          test -x "$sdk/build-tools/36.0.0/apksigner"
+          test -f "$sdk/ndk/27.2.12479018/source.properties"
+          test -x "$sdk/cmake/3.22.1/bin/cmake"
+          printf '%s\n' "ANDROID_HOME=$sdk" "ANDROID_SDK_ROOT=$sdk" "ANDROID_NDK_HOME=$sdk/ndk/27.2.12479018" "ANDROID_NDK_ROOT=$sdk/ndk/27.2.12479018" "ANDROID_NDK=$sdk/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          printf '%s\n' "$(dirname "$manager")" "$sdk/build-tools/36.0.0" "$sdk/cmake/3.22.1/bin" >> "$GITHUB_PATH"
+          printf '\nsdk.dir=%s\n' "$sdk" >> "$RUNNER_TEMP/android/local.properties"
+          du -sh "$RUNNER_TEMP/android" "$sdk" || true
+          df -h "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
       - name: Build signed preview APK
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
@@ -283,7 +372,12 @@ jobs:
             keytool -genkeypair -keystore "$KEYSTORE" -alias "$KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 3650 -storepass "$STORE_PASSWORD" -keypass "$KEY_PASSWORD" -dname "CN=OnyxGram Preview"
           fi
           chmod +x gradlew
-          ./gradlew --no-daemon :TMessagesProj_App:assembleAfatRelease -PRELEASE_STORE_PASSWORD="$STORE_PASSWORD" -PRELEASE_KEY_ALIAS="$KEY_ALIAS" -PRELEASE_KEY_PASSWORD="$KEY_PASSWORD"
+          # Bound JVM/workers for standard runners; leave room for native C++ builds.
+          memory_kb="$(awk '/MemTotal:/ {print $2}' /proc/meminfo)"
+          heap=3g
+          if [[ "$memory_kb" -gt 12000000 ]]; then heap=6g; fi
+          df -h "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+          ./gradlew --no-daemon --max-workers=2 -Dorg.gradle.jvmargs="-Xmx$heap -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8" :TMessagesProj_App:assembleAfatRelease -PRELEASE_STORE_PASSWORD="$STORE_PASSWORD" -PRELEASE_KEY_ALIAS="$KEY_ALIAS" -PRELEASE_KEY_PASSWORD="$KEY_PASSWORD"
           mkdir -p "$GITHUB_WORKSPACE/out"
           cp TMessagesProj_App/build/outputs/apk/afat/release/app.apk "$GITHUB_WORKSPACE/out/OnyxGram-Android.apk"
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$GITHUB_WORKSPACE/out/OnyxGram-Android.apk"
