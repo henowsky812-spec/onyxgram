@@ -255,6 +255,36 @@ jobs:
           python -m pip install -r "$RUNNER_TEMP/onyx-kit/requirements.txt"
           bash "$RUNNER_TEMP/onyx-kit/scripts/checkout-client.sh" ios "$RUNNER_TEMP/ios"
           python "$RUNNER_TEMP/onyx-kit/scripts/prepare_clients.py" ios "$RUNNER_TEMP/ios"
+      - name: Package unsigned device app without embedding a provisioning profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ios/build-system/bazel-rules/rules_apple"
+          test "$(git rev-parse HEAD)" = "1791d916de4083388f22e20248d8b010d23f0d6b"
+          test "$(git hash-object apple/internal/ios_rules.bzl)" = "e020315c96c5e13caa257212b81f11667f8cc8e4"
+          python - <<'PY'
+          from pathlib import Path
+          p = Path("apple/internal/ios_rules.bzl")
+          s = p.read_text()
+          start = s.index("def _ios_application_impl(ctx):")
+          end = s.index("\ndef ", start + 1)
+          body = s[start:end]
+          old = """    if platform_prerequisites.platform.is_device:
+                  processor_partials.append(
+                      partials.provisioning_profile_partial("""
+          # The pinned Bazel rules already disable signing for this feature.
+          # Skip only the profile-embedding partial, only when that feature is explicit
+          # and no profile exists. Signed device builds continue to require a real profile.
+          new = """    if platform_prerequisites.platform.is_device and (
+                  provisioning_profile or "disable_legacy_signing" not in features
+              ):
+                  processor_partials.append(
+                      partials.provisioning_profile_partial("""
+          assert body.count(old) == 1, "Unexpected pinned rules_apple source"
+          p.write_text(s[:start] + body.replace(old, new) + s[end:])
+          PY
+          git diff --check
+          git diff --stat
       - name: Build unsigned arm64 IPA
         run: |
           set -euo pipefail
