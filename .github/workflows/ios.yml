@@ -255,6 +255,50 @@ jobs:
           python -m pip install -r "$RUNNER_TEMP/onyx-kit/requirements.txt"
           bash "$RUNNER_TEMP/onyx-kit/scripts/checkout-client.sh" ios "$RUNNER_TEMP/ios"
           python "$RUNNER_TEMP/onyx-kit/scripts/prepare_clients.py" ios "$RUNNER_TEMP/ios"
+      - name: Remove dead backup discovery and disabled push/update no-ops
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ios"
+          python - <<'PY'
+          from pathlib import Path
+          n = Path("submodules/TelegramCore/Sources/Network/Network.swift")
+          s = n.read_text()
+          def once(text, old, new):
+              assert text.count(old) == 1, "Unexpected pinned source: " + old[:80]
+              return text.replace(old, new)
+          # Discovery was already disabled in prepare_clients.py; remove its unused
+          # iCloud source construction instead of suppressing Swift warnings.
+          global_context = "#if os(iOS)\nprivate let cloudDataContext = Atomic<CloudDataContext?>(value: nil)\n#endif\n"
+          s = once(s, global_context, "")
+          start = s.index("            var wrappedAdditionalSource: MTSignal?\n")
+          end = s.index("            #endif", start) + len("            #endif")
+          dead = s[start:end]
+          assert dead.count("wrappedAdditionalSource") == 2 and "makeCloudDataContext" in dead
+          s = s[:start] + "            // No iCloud or public backup-address discovery on OnyxGram." + s[end:]
+          s = once(s, "            apiEnvironment.accessHostOverride = networkSettings?.backupHostOverride", "            // Do not accept an alternate backup host.")
+          assert "wrappedAdditionalSource" not in s and "MTBackupAddressSignals.fetchBackupIps(" not in s
+          assert '2: ["2.26.86.87"]' in s
+          n.write_text(s)
+          # Void tuple expression statements can produce Swift warnings-as-errors.
+          # Replace the no-op expressions with comments without restoring either service.
+          p = Path("submodules/TelegramUI/Sources/AppDelegate.swift")
+          s = p.read_text()
+          for comment, count in [
+              ("/* OnyxGram: APNs disabled in sideload build. */", 3),
+              ("/* OnyxGram: APNs disabled. */", 1),
+              ("/* OnyxGram: no upstream update service. */", 2),
+          ]:
+              old = comment + " ()"
+              assert s.count(old) == count, "Unexpected disabled call count"
+              s = s.replace(old, comment)
+          assert "UIApplication.shared.registerForRemoteNotifications()" not in s
+          assert "UIApplication.shared.unregisterForRemoteNotifications()" not in s
+          assert "self.maybeCheckForUpdates()" not in s
+          p.write_text(s)
+          PY
+          git diff --check
+          git diff --numstat -- submodules/TelegramCore/Sources/Network/Network.swift submodules/TelegramUI/Sources/AppDelegate.swift
       - name: Package unsigned device app without embedding a provisioning profile
         shell: bash
         run: |
@@ -285,6 +329,14 @@ jobs:
           PY
           git diff --check
           git diff --stat
+      - name: Restore optional Bazel build cache
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/bazel-cache
+          key: onyx-ios-${{ runner.os }}-${{ runner.arch }}-xcode26.2-bazel8.4.2-source16f191d-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            onyx-ios-${{ runner.os }}-${{ runner.arch }}-xcode26.2-bazel8.4.2-source16f191d-
       - name: Build unsigned arm64 IPA
         run: |
           set -euo pipefail
@@ -304,6 +356,27 @@ jobs:
           unzip -t OnyxGram-iOS-unsigned.ipa
           python "$RUNNER_TEMP/onyx-kit/scripts/check-ipa.py" OnyxGram-iOS-unsigned.ipa
           shasum -a 256 OnyxGram-iOS-unsigned.ipa > SHA256SUMS
+      - name: Check optional Bazel cache size
+        id: cache-size
+        if: ${{ always() && !cancelled() }}
+        continue-on-error: true
+        run: |
+          cache="$RUNNER_TEMP/bazel-cache"
+          if [[ -d "$cache" ]]; then
+            kb="$(du -sk "$cache" | awk '{print $1}')"
+            echo "Bazel disk cache: ${kb} KiB"
+            # Limit optional saved cache to 4 GiB; don't upload oversized/empty caches.
+            if [[ "$kb" -gt 1024 && "$kb" -le 4194304 ]]; then
+              echo "save=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - name: Save optional Bazel cache for future attempts
+        if: ${{ always() && !cancelled() && steps.cache-size.outputs.save == 'true' }}
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/bazel-cache
+          key: onyx-ios-${{ runner.os }}-${{ runner.arch }}-xcode26.2-bazel8.4.2-source16f191d-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-artifact@v4
         with:
           name: OnyxGram-iOS-unsigned
